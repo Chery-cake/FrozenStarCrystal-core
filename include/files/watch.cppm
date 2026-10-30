@@ -41,8 +41,7 @@ struct file_stamp {
 // on-disk mtime/size has changed since the last (re)load.
 template <typename T = blob> class reloadable_file {
 public:
-  using loader_fn =
-      std::move_only_function<std::expected<T, error>(const path &)>;
+  using loader_fn = std::function<std::expected<T, error>(const path &)>;
 
 private:
   path p_;

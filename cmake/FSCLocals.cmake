@@ -114,6 +114,9 @@ function(fsc_cpm_or_local NAME)
         "OPTIONS"
         ${ARGN})
 
+    # Dependencies follow the consumer's shared/static choice.
+    list(APPEND ARG_OPTIONS "BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS}")
+
     if(NOT ARG_TEST_TARGET)
         set(ARG_TEST_TARGET "${NAME}")
     endif()
