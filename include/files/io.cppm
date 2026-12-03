@@ -20,7 +20,11 @@ import :internal;
 
 export namespace files {
 
-// ── Read ───────────────────────────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════
+// Declarations
+// ═══════════════════════════════════════════════════════════════════════
+
+// ── Read (raw bytes) ───────────────────────────────────────────────────
 template <IOPolicy Policy = IOPolicy::Auto>
 std::expected<blob, error> load(const path &p);
 std::expected<void, error> load_into(const path &, blob &);
@@ -34,7 +38,7 @@ pread(file_handle, std::uintmax_t, std::span<std::byte>, const path &p = {});
 std::expected<std::size_t, error> pread(const path &, std::uintmax_t,
                                         std::span<std::byte>);
 
-// ── Write ──────────────────────────────────────────────────────────────
+// ── Write (raw bytes) ──────────────────────────────────────────────────
 template <Sync Sync = Sync::File_and_dir, IOPolicy Policy = IOPolicy::Auto>
 std::expected<void, error> save_atomic(const path &,
                                        std::span<const std::byte>);
@@ -43,17 +47,20 @@ std::expected<void, error> save_exclusive(const path &,
                                           std::span<const std::byte>);
 std::expected<void, error> append(const path &, std::span<const std::byte>);
 
-template <Sync Sync, typename Body>
+template <Sync Sync = Sync::File_and_dir, typename Body>
 std::expected<void, error> atomic_replace(const path &, Body &&);
 
-template <StreamEncoder E, Sync Sync = Sync::File_and_dir>
-std::expected<void, error> save_streamed_atomic(const path &, E &,
-                                                std::span<const std::byte>,
-                                                size_t chunk = base_chunk_size);
+// ── Write (codec-driven) ───────────────────────────────────────────────
+// P = payload: span<const byte> for streaming byte codecs, an asset for
+// asset codecs (one-shot under the hood).
+template <typename E, Sync Sync = Sync::File_and_dir, typename P>
+  requires Encoder<E, P>
+std::expected<void, error> save_streamed_atomic(const path &, E &, const P &,
+                                                std::size_t = base_chunk_size);
 
-template <StreamEncoder E, Sync Sync = Sync::None>
-std::expected<void, error> write_streamed(const path &p, E &enc,
-                                          std::span<const std::byte> data,
+template <typename E, Sync Sync = Sync::None, typename P>
+  requires Encoder<E, const P &>
+std::expected<void, error> write_streamed(const path &p, E &enc, const P &data,
                                           std::size_t chunk = base_chunk_size) {
   return save_streamed_atomic<E, Sync>(p, enc, data, chunk);
 }
@@ -67,26 +74,32 @@ std::expected<std::size_t, error> pwrite(file_handle h, std::uintmax_t offset,
 std::expected<std::size_t, error> pwrite(const path &, std::uintmax_t,
                                          std::span<const std::byte>);
 
-// ── Streamed read ──────────────────────────────────────────────────────
-template <StreamDecoder D>
-std::expected<blob, error> load_streamed(const path &, D &,
-                                         size_t = base_chunk_size);
+// ── Read (codec-driven) ────────────────────────────────────────────────
+// Return type is decoded_t<D>: blob for byte decoders, image/asset otherwise.
+template <AnyDecoder D>
+std::expected<decoded_t<D>, error> load_streamed(const path &, D &,
+                                                 std::size_t = base_chunk_size);
 
-template <StreamDecoder D, ChunkConsumer F>
+template <AnyDecoder D, ChunkConsumer F>
+  requires Decoder<D, blob> // streaming-to-consumer only makes sense for blob
 std::expected<void, error> load_streamed(const path &, D &, F &&,
-                                         size_t = base_chunk_size);
+                                         std::size_t = base_chunk_size);
 
 // ── Codec convenience ──────────────────────────────────────────────────
-template <Encoder E>
-std::expected<void, error> save(const path &, std::span<const std::byte>,
-                                const E &);
+template <typename P, typename E>
+  requires Encoder<E, P>
+std::expected<void, error> save(const path &, const P &, E &);
 
-template <Decoder D> std::expected<blob, error> load(const path &, const D &);
-template <Decoder D1, Decoder... Ds>
+template <AnyDecoder D>
+std::expected<decoded_t<D>, error> load(const path &, D &);
+
+// Chain only makes sense for byte decoders (blob → blob → …).
+template <typename D1, typename... Ds>
+  requires(Decoder<D1, blob> && (Decoder<Ds, blob> && ...))
 std::expected<blob, error> load(const path &, D1, Ds...);
 
 // ═══════════════════════════════════════════════════════════════════════
-// Template implementations
+// Implementations
 // ═══════════════════════════════════════════════════════════════════════
 
 template <IOPolicy Policy> std::expected<blob, error> load(const path &p) {
@@ -281,78 +294,185 @@ std::expected<void, error> atomic_replace(const path &target, Body &&body) {
   return {};
 }
 
-template <StreamEncoder E, Sync Sync>
+// ── save_streamed_atomic (streamed for bytes, one-shot for assets) ─────
+template <typename E, Sync Sync, typename P>
+  requires Encoder<E, P>
 std::expected<void, error> save_streamed_atomic(const path &target, E &enc,
-                                                std::span<const std::byte> data,
+                                                const P &data,
                                                 std::size_t chunk) {
-  if (!valid_chunk(chunk))
+  if (!valid_chunk(chunk)) {
     return std::unexpected{chunk_err(target, "save_streamed_atomic")};
-  return atomic_replace<Sync>(target, [&](file_handle h, const path &tmp) {
-    for (std::size_t off = 0; off < data.size(); off += chunk) {
-      auto piece = data.subspan(off, std::min(chunk, data.size() - off));
-      auto out = enc.encode(piece);
-      if (auto w = write_all(h, out, tmp); !w)
-        return w;
-    }
-    return std::expected<void, error>{};
-  });
+  }
+
+  return atomic_replace<Sync>(
+      target,
+      [&](file_handle h, const path &tmp) -> std::expected<void, error> {
+        if constexpr (Encoder<E, std::span<const std::byte>> &&
+                      std::convertible_to<const P &,
+                                          std::span<const std::byte>>) {
+          // Byte codec + byte payload → stream in chunks.
+          auto sp = std::span<const std::byte>(data);
+          for (std::size_t off = 0; off < sp.size(); off += chunk) {
+            auto piece = sp.subspan(off, std::min(chunk, sp.size() - off));
+            auto out = at_path<blob>(enc.encode(piece), target,
+                                     "save_streamed_atomic:encode");
+            if (!out) {
+              return std::unexpected{std::move(out.error())};
+            }
+            if (auto w = write_all(h, *out, tmp); !w) {
+              return w;
+            }
+          }
+        } else {
+          auto out = at_path<blob>(enc.encode(data), target,
+                                   "save_streamed_atomic:encode");
+          if (!out) {
+            return std::unexpected{std::move(out.error())};
+          }
+          if (auto w = write_all(h, *out, tmp); !w) {
+            return w;
+          }
+        }
+        return {};
+      });
 }
 
-template <StreamDecoder D>
-std::expected<blob, error> load_streamed(const path &p, D &dec,
+// ── load_streamed (streamed for blob decoders, one-shot otherwise) ─────
+template <AnyDecoder D>
+std::expected<decoded_t<D>, error> load_streamed(const path &p, D &dec,
+                                                 std::size_t chunk) {
+  using V = decoded_t<D>;
+  if constexpr (std::is_same_v<V, blob>) {
+    if (!valid_chunk(chunk)) {
+      return std::unexpected{chunk_err(p, "load_streamed")};
+    }
+    blob out;
+    std::optional<error> fail;
+    auto r = for_each_chunk(
+        p,
+        [&](std::span<const std::byte> c) {
+          if (fail) {
+            return;
+          }
+          auto part = at_path<blob>(dec.decode(c), p, "load_streamed:decode");
+          if (!part) {
+            fail = std::move(part.error());
+            return;
+          }
+          out.insert(out.end(), part->begin(), part->end());
+        },
+        chunk);
+    if (!r) {
+      return std::unexpected{std::move(r.error())};
+    }
+    if (fail) {
+      return std::unexpected{std::move(*fail)};
+    }
+    return std::expected<blob, error>{std::move(out)};
+  } else {
+    // Asset decoder: decode whole-file at once; chunk is ignored.
+    auto raw = load(p);
+    if (!raw) {
+      return std::unexpected{std::move(raw.error())};
+    }
+    return at_path<V>(dec.decode(std::span<const std::byte>(*raw)), p,
+                      "load_streamed:decode");
+  }
+}
+
+template <AnyDecoder D, ChunkConsumer F>
+  requires Decoder<D, blob>
+std::expected<void, error> load_streamed(const path &p, D &dec, F &&f,
                                          std::size_t chunk) {
-  blob out;
+  if (!valid_chunk(chunk)) {
+    return std::unexpected{chunk_err(p, "load_streamed")};
+  }
+  std::optional<error> fail;
   auto r = for_each_chunk(
       p,
       [&](std::span<const std::byte> c) {
-        auto part = dec.decode(c);
-        out.insert(out.end(), part.begin(), part.end());
+        if (fail) {
+          return;
+        }
+        auto part = at_path<blob>(dec.decode(c), p, "load_streamed:decode");
+        if (!part) {
+          fail = std::move(part.error());
+          return;
+        }
+        f(std::span<const std::byte>(*part));
       },
       chunk);
   if (!r) {
     return std::unexpected{std::move(r.error())};
   }
-  return out;
+  if (fail) {
+    return std::unexpected{std::move(*fail)};
+  }
+  return {};
 }
 
-template <StreamDecoder D, ChunkConsumer F>
-std::expected<void, error> load_streamed(const path &p, D &dec, F &&f,
-                                         std::size_t chunk) {
-  return for_each_chunk(
-      p,
-      [&](std::span<const std::byte> c) {
-        auto part = dec.decode(c);
-        f(std::span<const std::byte>(part));
-      },
-      chunk);
+// ── save (codec convenience, works for assets and bytes) ───────────────
+template <typename P, typename E>
+  requires Encoder<E, P>
+std::expected<void, error> save(const path &p, const P &value, E &enc) {
+  auto out = at_path<blob>(enc.encode(value), p, "save:encode");
+  if (!out) {
+    return std::unexpected{std::move(out.error())};
+  }
+  return save_atomic(p, std::span<const std::byte>(*out));
 }
 
-template <Encoder E>
-std::expected<void, error> save(const path &p, std::span<const std::byte> data,
-                                const E &enc) {
-  auto encoded = enc.encode(data);
-  return save_atomic(p, std::span<const std::byte>(encoded));
-}
-
-template <Decoder D>
-std::expected<blob, error> load(const path &p, const D &d) {
+// ── load (codec convenience, return type from decoder) ─────────────────
+template <AnyDecoder D>
+std::expected<decoded_t<D>, error> load(const path &p, D &d) {
+  using V = decoded_t<D>;
   auto raw = load(p);
   if (!raw) {
     return std::unexpected{std::move(raw.error())};
   }
-  auto decoded = d.decode(std::span<const std::byte>(*raw));
-  return std::expected<blob, error>{std::move(decoded)};
+  return at_path<V>(d.decode(std::span<const std::byte>(*raw)), p,
+                    "load:decode");
 }
 
-template <Decoder D1, Decoder... Ds>
+// ── load chain (blob-only) ─────────────────────────────────────────────
+template <typename D1, typename... Ds>
+  requires(Decoder<D1, blob> && (Decoder<Ds, blob> && ...))
 std::expected<blob, error> load(const path &p, D1 d1, Ds... ds) {
   auto raw = load(p);
   if (!raw) {
-    return std::unexpected(std::move(raw.error()));
+    return std::unexpected{std::move(raw.error())};
   }
 
-  *raw = d1.decode(std::span<const std::byte>(*raw));
-  ((*raw = ds.decode(std::span<const std::byte>(*raw))), ...);
+  auto apply = [&](auto &d) -> std::expected<void, error> {
+    auto r = at_path<blob>(d.decode(std::span<const std::byte>(*raw)), p,
+                           "load:chain");
+    if (!r) {
+      return std::unexpected{std::move(r.error())};
+    }
+    *raw = std::move(*r);
+    return {};
+  };
+
+  if (auto e = apply(d1); !e) {
+    return std::unexpected{std::move(e.error())};
+  }
+
+  std::expected<void, error> fail{};
+  bool failed = false;
+  auto step = [&](auto &d) {
+    if (failed) {
+      return;
+    }
+    auto e = apply(d);
+    if (!e) {
+      fail = std::move(e);
+      failed = true;
+    }
+  };
+  (step(ds), ...);
+  if (failed) {
+    return std::unexpected{std::move(fail.error())};
+  }
 
   return std::move(*raw);
 }

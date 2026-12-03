@@ -55,13 +55,16 @@ struct ConstDec {
   blob decode(std::span<const std::byte>) const { return {}; }
 };
 
-static_assert(Encoder<ConstEnc>);
-static_assert(StreamEncoder<ConstEnc>);
-static_assert(!Encoder<NonConstEnc>); // needs const
-static_assert(StreamEncoder<NonConstEnc>);
-static_assert(Decoder<ConstDec>);
-static_assert(Codec<ConstEnc> == false); // ConstEnc has no decode()
-static_assert(NamedCodec<ConstEnc> == false);
+static_assert(Encoder<ConstEnc, std::span<const std::byte>>);
+static_assert(Encoder<ConstEnc, std::span<const std::byte>>);
+static_assert(
+    Encoder<NonConstEnc,
+            std::span<const std::byte>>); // needed const, was !Encoder<>
+static_assert(Encoder<NonConstEnc, std::span<const std::byte>>);
+static_assert(Decoder<ConstDec, blob>);
+static_assert(!Codec<ConstEnc, std::span<const std::byte>,
+                     blob>); // ConstEnc has no decode()
+static_assert(!NamedCodec<ConstEnc, std::span<const std::byte>, blob>);
 
 } // namespace
 

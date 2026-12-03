@@ -71,40 +71,90 @@ inline blob to_blob(std::span<const std::byte> b) {
 }
 inline blob to_blob(std::string_view sv) { return to_blob(as_span(sv)); }
 
-template <typename T>
-concept Encoder = requires(const T &t, std::span<const std::byte> in) {
-  { t.encode(in) } -> std::convertible_to<blob>;
+// ── result-inspection helpers ───────────────────────────────────────────
+template <typename R>
+inline constexpr bool is_expected_v = requires {
+  typename std::remove_cvref_t<R>::value_type;
+  typename std::remove_cvref_t<R>::error_type;
 };
 
-template <typename T>
-concept StreamEncoder = requires(T &t, std::span<const std::byte> in) {
-  { t.encode(in) } -> std::convertible_to<blob>;
+// Unwrap either a raw value or expected<value,error> into
+// expected<value,error>.
+template <typename T, typename R> std::expected<T, error> as_expected(R &&r) {
+  if constexpr (is_expected_v<R>) {
+    return std::forward<R>(r);
+  } else {
+    return std::expected<T, error>{std::forward<R>(r)};
+  }
+}
+
+template <typename R> consteval auto result_value_impl() {
+  if constexpr (is_expected_v<R>) {
+    return std::type_identity<typename std::remove_cvref_t<R>::value_type>{};
+  } else {
+    return std::type_identity<std::remove_cvref_t<R>>{};
+  }
+}
+
+template <typename R>
+using result_value_t = typename decltype(result_value_impl<R>())::type;
+
+// Unwrap a codec result AND stamp the caller's path onto any error.
+// Preserves the codec-supplied `op`; if the codec left it empty, falls
+// back to the caller-supplied op string.
+template <typename T, typename R>
+std::expected<T, error> at_path(R &&r, const path &p,
+                                std::string_view op = {}) {
+  auto result = as_expected<T>(std::forward<R>(r));
+  if (!result) {
+    auto &e = result.error();
+    return std::unexpected{error{e.code, p, e.op.empty() ? op : e.op}};
+  }
+  return result;
+}
+
+// A type C encodes a value of type V (passed as const V&) to raw bytes.
+template <typename C, typename V>
+concept Encoder = requires(C &c, const V &in) {
+  { c.encode(in) };
+  requires std::convertible_to<result_value_t<decltype(c.encode(in))>, blob>;
 };
 
-template <typename T>
-concept Decoder = requires(const T &t, std::span<const std::byte> in) {
-  { t.decode(in) } -> std::convertible_to<blob>;
+// A type C decodes raw bytes to a value of type V.
+template <typename C, typename V>
+concept Decoder = requires(C &c, std::span<const std::byte> in) {
+  { c.decode(in) };
+  requires std::convertible_to<
+      result_value_t<decltype(std::declval<C &>().decode(
+          std::declval<std::span<const std::byte>>()))>,
+      V>;
 };
 
-template <typename T>
-concept StreamDecoder = requires(T &t, std::span<const std::byte> in) {
-  { t.decode(in) } -> std::convertible_to<blob>;
+template <typename D>
+concept AnyDecoder = requires(D &d, std::span<const std::byte> s) {
+  { d.decode(s) };
 };
 
-template <typename T>
-concept Codec = Encoder<T> && Decoder<T>;
+template <typename D>
+using decoded_t = result_value_t<decltype(std::declval<D &>().decode(
+    std::declval<std::span<const std::byte>>()))>;
 
-template <typename T>
-concept StreamCodec = StreamEncoder<T> && StreamDecoder<T>;
+// Convenience aliases
+template <typename C>
+concept BlobEncoder = Encoder<C, std::span<const std::byte>>;
 
-template <typename T>
-concept NamedCodec = Codec<T> && requires(const T &t) {
-  { t.name() } -> std::convertible_to<std::string_view>;
-};
+template <typename C>
+concept BlobDecoder = Decoder<C, blob>;
 
-template <typename T>
-concept StreamNamedCodec = StreamCodec<T> && requires(const T &t) {
-  { t.name() } -> std::convertible_to<std::string_view>;
+// Round‑trip codec: encodes/decodes the same value type.
+// (Asymmetric codecs, e.g. importer formats, can still be modeled as
+// separate Encoder<E,Vin> / Decoder<D,Vout>.)
+template <typename C, typename Vin, typename Vout = Vin>
+concept Codec = Encoder<C, Vin> && Decoder<C, Vout>;
+
+template <typename C, typename Vin, typename Vout = Vin>
+concept NamedCodec = Codec<C, Vin, Vout> && requires(C &c) {
+  { c.name() } -> std::convertible_to<std::string_view>;
 };
 
 template <typename T>
